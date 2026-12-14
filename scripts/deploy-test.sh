@@ -11,7 +11,6 @@ set -euo pipefail
 
 HOST=${1:-}
 FEED=https://github.com/Whatever-Co/Kanpe/releases/latest/download/appcast.xml
-TEAM=G5G54TCH8W
 STAGING=Library/Caches/kanpe-deploy
 
 cd "$(dirname "$0")/.."
@@ -23,16 +22,11 @@ BUILD=$(sed -n 's:.*<sparkle\:version>\([0-9]*\)</.*:\1:p' <<<"$APPCAST" | head 
 PUBLISHED=$(sed -n 's:.*<sparkle\:shortVersionString>\([^<]*\)</.*:\1:p' <<<"$APPCAST" | head -1)
 [[ -n $BUILD && -n $PUBLISHED ]] || { echo "error: cannot read the published version from $FEED" >&2; exit 1; }
 VERSION="$PUBLISHED-test.$(git rev-parse --short HEAD)"
-[[ -z $(git status --porcelain --untracked-files=no) ]] || VERSION+=".dirty"
+CHANGES=$(git status --porcelain -- Sources Resources Config project.yml)
+[[ -z $CHANGES ]] || VERSION+=".dirty"
 
-xcodegen generate
-xcodebuild -quiet -project Kanpe.xcodeproj -scheme Kanpe -configuration Release -derivedDataPath build \
-  MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" build
-
-APP=build/Build/Products/Release/Kanpe.app
-codesign --verify --deep --strict \
-  -R="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = $TEAM" \
-  "$APP"
+scripts/build-app.sh "$VERSION" "$BUILD" build/deploy-test
+APP=build/deploy-test/export/Kanpe.app
 
 on_target() { if [[ -n $HOST ]]; then ssh "$HOST" "$@"; else (cd ~ && bash -c "$*"); fi; }
 
@@ -46,11 +40,13 @@ cd ~
 staged=Library/Caches/kanpe-deploy
 running() { pgrep -f "$HOME/Applications/Kanpe.app/Contents/MacOS/Kanpe" >/dev/null; }
 
+codesign --verify --deep --strict "$staged/Kanpe.app"
+
 # The check and the quit stay together: a recording can start between separate steps.
+ls Documents >/dev/null  # stop here if unreadable: that must not pass as "not recording"
 if [[ -d Documents/Kanpe ]]; then
-  recording=$(find Documents/Kanpe -maxdepth 2 \( -name transcript.md -o -name '*.m4a' \) -mmin -1)
+  recording=$(find Documents/Kanpe/ -maxdepth 2 \( -name transcript.md -o -name '*.m4a' \) -mmin -1)
   if [[ -n $recording ]]; then
-    rm -r "$staged"
     echo "error: a meeting is being recorded, or ended less than a minute ago" >&2; exit 1
   fi
 fi
@@ -59,10 +55,16 @@ if running; then
   for _ in {1..20}; do running || break; sleep 0.5; done
   if running; then echo "error: Kanpe did not quit" >&2; exit 1; fi
 fi
+# Replace the bundle as a whole, so a failure leaves the old one and no old file attributes stay.
 mkdir -p Applications
-rsync -a --delete "$staged/Kanpe.app/" Applications/Kanpe.app/
+old=$staged/old.app
+[[ ! -e Applications/Kanpe.app ]] || mv Applications/Kanpe.app "$old"
+if ! mv "$staged/Kanpe.app" Applications/Kanpe.app; then
+  [[ ! -e $old ]] || mv "$old" Applications/Kanpe.app
+  open "$HOME/Applications/Kanpe.app"
+  echo "error: could not replace Kanpe.app; the old one is back" >&2; exit 1
+fi
 rm -r "$staged"
-codesign --verify --deep --strict Applications/Kanpe.app
 open "$HOME/Applications/Kanpe.app"
 INSTALL
 

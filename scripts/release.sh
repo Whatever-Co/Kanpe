@@ -37,32 +37,10 @@ fi
 # CFBundleVersion must grow with every release; Sparkle compares it.
 BUILD=$(git rev-list --count HEAD)
 OUT=build/release/$VERSION
-rm -rf "$OUT"
+scripts/build-app.sh "$VERSION" "$BUILD" "$OUT"
 mkdir -p "$OUT/dist"
 
-xcodegen generate
-xcodebuild -project Kanpe.xcodeproj -scheme Kanpe -configuration Release \
-  -derivedDataPath build -archivePath "$OUT/Kanpe.xcarchive" \
-  MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
-  archive
-
-cat > "$OUT/ExportOptions.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key><string>developer-id</string>
-  <key>signingStyle</key><string>manual</string>
-  <key>signingCertificate</key><string>Developer ID Application</string>
-  <key>teamID</key><string>G5G54TCH8W</string>
-</dict>
-</plist>
-PLIST
-xcodebuild -exportArchive -archivePath "$OUT/Kanpe.xcarchive" \
-  -exportOptionsPlist "$OUT/ExportOptions.plist" -exportPath "$OUT/export"
-
 APP="$OUT/export/Kanpe.app"
-codesign --verify --deep --strict "$APP"
 
 ditto -c -k --keepParent "$APP" "$OUT/notarize.zip"
 xcrun notarytool submit "$OUT/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
