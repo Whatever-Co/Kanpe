@@ -161,13 +161,14 @@ Not built yet: mic Japanese → English TTS routed into the meeting (virtual aud
 ```bash
 xcodegen generate
 xcodebuild -project Kanpe.xcodeproj -scheme Kanpe -configuration Debug -derivedDataPath build build
-rsync -a --delete build/Build/Products/Debug/Kanpe.app/ ~/Applications/Kanpe.app/
-open ~/Applications/Kanpe.app
 ```
 
-Install to `~/Applications/Kanpe.app` (findable from Spotlight); swap it only after the recording
-check in Gotchas. Machine-specific notes (which Macs, deploy commands, where keys are kept) go in the
-gitignored `CLAUDE.local.md`. CI (`.github/workflows/build.yml`, `macos-26`) builds every PR with signing off.
+To install a test build, run `scripts/deploy-test.sh` (this Mac) or `scripts/deploy-test.sh <ssh host>`. It
+signs with Developer ID like a release, reuses the published build number, stops if a meeting is being
+recorded, then swaps `~/Applications/Kanpe.app` and opens it. Do not install the Debug build there: its signature
+differs, so the Accessibility, microphone, audio-capture and Keychain approvals stop matching (2026-12-14: Kanpe
+logged no Accessibility permission, which the mute sync needs, on a Mac that got a Debug build).
+Machine-specific notes (which Macs, deploy commands, where keys are kept) go in the gitignored `CLAUDE.local.md`. CI (`.github/workflows/build.yml`, `macos-26`) builds every PR with signing off.
 
 ## Release (Sparkle)
 
