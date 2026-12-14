@@ -19,6 +19,12 @@ final class AudioFileRecorder {
     var onError: ((String) -> Void)?
     private var reported = false
     private var lastOpenFailure = Date.distantPast
+    /// 最後のバッファが届いた時刻（書き込みキューで読み書きする）。
+    private var lastArrival: Date?
+    /// 届かない時間がこれを超えたら途切れとみなし、無音で埋める。
+    private static let gapThreshold: TimeInterval = 0.5
+    /// これより長い途切れ（スリープなど）は埋めずに新しいファイルに分ける。
+    private static let longGap: TimeInterval = 60
 
     init(folder: URL, name: String) {
         self.folder = folder
@@ -36,7 +42,11 @@ final class AudioFileRecorder {
                 if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) }
             }
         }
-        queue.async { [self] in write(copy) }
+        let arrival = Date()
+        queue.async { [self] in
+            fillGap(before: copy, arrivedAt: arrival)
+            write(copy)
+        }
     }
 
     /// 書き込み待ちを流しきってファイルを閉じる。閉じ終わるまで待つ：m4a は閉じるときに目次（moov）を
@@ -46,6 +56,38 @@ final class AudioFileRecorder {
             closed = true
             file = nil
             fileFormat = nil
+        }
+    }
+
+    /// 音源の立て直しで途切れた分を埋める。飛ばすとファイルの時間が縮み、再文字起こしの時刻がずれる。
+    private func fillGap(before buffer: AVAudioPCMBuffer, arrivedAt arrival: Date) {
+        defer { lastArrival = arrival }
+        // 形式が変わったときは新しいファイルになり、時刻はその作成日時で合う。
+        guard let lastArrival, let file, fileFormat == buffer.format else { return }
+        let rate = buffer.format.sampleRate
+        let gap = arrival.timeIntervalSince(lastArrival) - Double(buffer.frameLength) / rate
+        guard gap > Self.gapThreshold else { return }
+        guard gap < Self.longGap else {
+            openFile(for: buffer.format)
+            return
+        }
+        guard let silence = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: AVAudioFrameCount(rate)) else {
+            return
+        }
+        silence.frameLength = silence.frameCapacity
+        for audio in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
+            if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) }
+        }
+        var remaining = AVAudioFrameCount(gap * rate)
+        do {
+            while remaining > 0 {
+                silence.frameLength = min(remaining, silence.frameCapacity)
+                try file.write(from: silence)
+                remaining -= silence.frameLength
+            }
+            log.info("[\(self.name, privacy: .public)] filled \(gap, privacy: .public) s of missing audio with silence")
+        } catch {
+            report("書き込み失敗: \(error.localizedDescription)")
         }
     }
 

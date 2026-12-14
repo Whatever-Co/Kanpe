@@ -20,10 +20,12 @@ final class MicCaptureSource: AudioCaptureSource {
     private var pendingRestart: DispatchWorkItem?
     private var hold: (device: AudioDeviceID, proc: AudioDeviceIOProcID)?
 
-    /// 構成変更の通知がこの時間止んでから立て直す。
+    private var reportedFailure = false
+
     private static let settleTime: TimeInterval = 1
     private static let retryInterval: TimeInterval = 0.3
     private static let retryLimit: TimeInterval = 5
+    private static let recoveryInterval: TimeInterval = 3
 
     func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
         try queue.sync { try startOnQueue(onBuffer: onBuffer) }
@@ -69,13 +71,15 @@ final class MicCaptureSource: AudioCaptureSource {
         }
     }
 
-    /// Bluetooth ヘッドセットはマイクを開くと数百 ms かけて 48 kHz → 24 kHz に切り替わる。その途中は
-    /// 起動に失敗しうるので、engine を作り直しながら落ち着くまで試す。
+    /// Bluetooth マイクは開いた直後に形式が切り替わり、その途中は起動に失敗しうる。落ち着くまで試す。
     private func startEngineWithRetry() throws {
         let deadline = Date().addingTimeInterval(Self.retryLimit)
         while true {
             guard !stopRequested.withLock({ $0 }) else { throw CancellationError() }
-            holdInputDevice()
+            guard let device = preferredDeviceID ?? Self.defaultInputDevice() else {
+                throw Self.error("入力デバイスが見つからない")
+            }
+            holdInputDevice(device)
             do {
                 return try startEngine()
             } catch {
@@ -99,14 +103,12 @@ final class MicCaptureSource: AudioCaptureSource {
         let hardwareRate = input.inputFormat(forBus: 0).sampleRate
         let format = input.outputFormat(forBus: 0)
         guard hardwareRate > 0, hardwareRate == format.sampleRate else {
-            throw Self.error("入力形式が切り替え中 (\(hardwareRate) Hz / \(format.sampleRate) Hz)")
+            throw Self.error("マイクの形式が定まらない (\(hardwareRate) Hz / \(format.sampleRate) Hz)")
         }
-        // この確認の直後に切り替わることもある。その例外は AudioTapInstaller がエラーにする。
-        try AudioTapInstaller.installTap(on: input, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+        // この確認の直後に切り替わることもある。その例外は AudioEngineStarter がエラーにする。
+        try AudioEngineStarter.start(engine, tapBufferSize: 4096, format: format) { [weak self] buffer, _ in
             self?.onBuffer?(buffer)
         }
-        engine.prepare()
-        try engine.start()
     }
 
     private func teardownEngine() {
@@ -117,17 +119,20 @@ final class MicCaptureSource: AudioCaptureSource {
     }
 
     /// AVAudioEngine stops itself and sends this when audio config changes mid-session (device
-    /// switch, sample-rate change, sleep/wake). Without recovery the tap goes silent and never
-    /// resumes; restart on `queue` once the notifications have settled.
+    /// switch, sample-rate change, sleep/wake). Restart once the notifications have settled.
     private func handleConfigurationChange(of changed: AVAudioEngine?) {
         queue.async { [weak self] in
             // 作り直す前の engine から遅れて届いた通知では、動いている engine を止めない。
             guard let self, self.onBuffer != nil, let changed, changed === self.engine else { return }
-            self.pendingRestart?.cancel()
-            let work = DispatchWorkItem { [weak self] in self?.restart() }
-            self.pendingRestart = work
-            self.queue.asyncAfter(deadline: .now() + Self.settleTime, execute: work)
+            self.scheduleRestart(after: Self.settleTime)
         }
+    }
+
+    private func scheduleRestart(after delay: TimeInterval) {
+        pendingRestart?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.restart() }
+        pendingRestart = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func restart() {
@@ -136,31 +141,31 @@ final class MicCaptureSource: AudioCaptureSource {
         teardownEngine()
         do {
             try startEngineWithRetry()
+            reportedFailure = false
             log.info("restarted after configuration change")
         } catch is CancellationError {
             // stop() が続けて後始末する。
         } catch {
             log.error("restart failed: \(error.localizedDescription, privacy: .public)")
-            onFailure?("マイクを再開できない: \(error.localizedDescription)")
+            if !reportedFailure {
+                reportedFailure = true
+                onFailure?("マイクを再開できない（再試行中）: \(error.localizedDescription)")
+            }
+            // engine が無いと構成変更の通知も来ないので、マイクが戻るまで自分で試し続ける。
+            releaseInputDevice()
+            scheduleRestart(after: Self.recoveryInterval)
         }
     }
 
     // MARK: - 入力デバイスの保持
 
-    /// 何もしない IOProc で入力デバイスを開いたままにする。engine だけだと、構成変更で engine が止まるたびに
-    /// AirPods が 48 kHz に戻り、開き直すとまた 24 kHz に切り替わって次の構成変更が届き、立て直しが
-    /// 終わらない（2026-12-14 に AirPods Max で発生）。失敗しても録音はできるので、ログだけ残す。
-    private func holdInputDevice() {
-        guard let device = preferredDeviceID ?? Self.defaultInputDevice() else { return }
+    /// 空の IOProc で入力デバイスを開いたままにする。engine の作り直しでデバイスが閉じると、AirPods Max の
+    /// 形式がまた切り替わるため（AGENTS.md）。失敗しても録音はできるので、ログだけ残す。
+    private func holdInputDevice(_ device: AudioDeviceID) {
         guard hold?.device != device else { return }
         releaseInputDevice()
         var proc: AudioDeviceIOProcID?
-        var status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { _, _, _, output, _ in
-            // 入出力が 1 つのデバイスでは出力側も呼ばれるので、無音を書く。
-            for buffer in UnsafeMutableAudioBufferListPointer(output) {
-                if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
-            }
-        }
+        var status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { _, _, _, _, _ in }
         guard status == noErr, let proc else {
             log.error("cannot hold input device: \(status, privacy: .public)")
             return
