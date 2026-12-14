@@ -207,6 +207,11 @@ a release (Developer ID) build changes the signature, so Keychain and audio-capt
   already reads 停止 and the mode/context pickers are disabled. Each stream joins `streams` before its
   source start is awaited, so `stop()` (button, quit, Soniox error) cancels the start and closes every
   stream, including one still starting — a quit mid-start still writes the m4a index.
+- Opening the AirPods Max mic switched its input from 48 kHz to 24 kHz mid-start (studio, macOS 26.6, 2026-12-14;
+  not on the MBP, macOS 27, and not while a meeting app already holds the mic). Each switch stops `AVAudioEngine`,
+  and restarting at once made the rate flip again until `installTap` raised an NSException and the app died. So
+  `MicCaptureSource` restarts only after changes settle and holds the input device open across restarts.
+  `AudioFileRecorder` fills the missing seconds with silence to keep retranscription times right
 - API keys live in Keychain (service `co.whatever.Kanpe`, accounts `soniox-api-key` /
   `anthropic-api-key`), entered in Settings (⌘,). They cannot be written over ssh
   (`security add-generic-password` → "User interaction is not allowed": the login keychain is locked for
