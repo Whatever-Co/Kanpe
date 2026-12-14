@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build Kanpe.app signed with Developer ID, as released: <out>/export/Kanpe.app
 #
-#   scripts/build-app.sh <version> <build number> <out dir>
+#   scripts/build-app.sh <version> <build number> <out dir under build/, wiped first>
 #
 # archive + export, not a plain build: export re-signs Sparkle's nested helpers, and a plain build adds
 # the get-task-allow entitlement, which lets other processes attach to the app.
@@ -10,6 +10,7 @@ set -euo pipefail
 VERSION=${1:?version}
 BUILD=${2:?build number}
 OUT=${3:?output directory}
+[[ $OUT == build/?* && $OUT != *..* ]] || { echo "error: the output directory must be under build/" >&2; exit 1; }
 
 cd "$(dirname "$0")/.."
 

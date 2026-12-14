@@ -55,17 +55,22 @@ if running; then
   for _ in {1..20}; do running || break; sleep 0.5; done
   if running; then echo "error: Kanpe did not quit" >&2; exit 1; fi
 fi
+# Kanpe is closed from here on: however this ends, reopen what is installed.
+trap 'open "$HOME/Applications/Kanpe.app"' EXIT
+
 # Replace the bundle as a whole, so a failure leaves the old one and no old file attributes stay.
 mkdir -p Applications
 old=$staged/old.app
-[[ ! -e Applications/Kanpe.app ]] || mv Applications/Kanpe.app "$old"
-if ! mv "$staged/Kanpe.app" Applications/Kanpe.app; then
-  [[ ! -e $old ]] || mv "$old" Applications/Kanpe.app
-  open "$HOME/Applications/Kanpe.app"
-  echo "error: could not replace Kanpe.app; the old one is back" >&2; exit 1
+if [[ -e Applications/Kanpe.app ]]; then
+  rm -rf "$old"
+  mv Applications/Kanpe.app "$old"
 fi
-rm -r "$staged"
-open "$HOME/Applications/Kanpe.app"
+if ! mv "$staged/Kanpe.app" Applications/Kanpe.app; then
+  rm -rf Applications/Kanpe.app
+  [[ ! -e $old ]] || mv "$old" Applications/Kanpe.app
+  echo "error: could not install the new Kanpe.app; any old one is back" >&2; exit 1
+fi
+rm -r "$staged" || echo "warning: could not remove $staged" >&2
 INSTALL
 
 echo "Installed $VERSION (build $BUILD) on ${HOST:-this Mac}"
