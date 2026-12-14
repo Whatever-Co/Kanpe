@@ -35,10 +35,11 @@ final class SonioxTranslationEngine: TranscriptionEngine {
     }
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
 
-    /// 一時停止中（Meet でミュート中など）。音声を送らず、接続が切れないよう keepalive を送る。
+    /// 一時停止中（Meet でミュート中など）。音声を送らない。
     /// 音声スレッドからも読むのでロックで守る。
     private let paused = OSAllocatedUnfairLock(initialState: false)
     private var keepalive: DispatchSourceTimer?
+    private let fedSinceTick = OSAllocatedUnfairLock(initialState: false)
     private let maxReconnectDelay: TimeInterval = 8
 
     init(apiKey: String, languageHints: [String], targetLanguage: String,
@@ -68,6 +69,7 @@ final class SonioxTranslationEngine: TranscriptionEngine {
             s.fatal = false
             s.reconnectDelay = 0.5
         }
+        startKeepalive()
         connect()
     }
 
@@ -198,12 +200,30 @@ final class SonioxTranslationEngine: TranscriptionEngine {
 
     var isPaused: Bool { paused.withLock { $0 } }
 
-    /// 一時停止の切り替え。Soniox は 20 秒音声も keepalive も来ないと切断するので、停止中は 8 秒ごとに送る。
-    /// 料金は接続している時間ずっとかかる（停止中も）。
+    /// Soniox は 20 秒何も届かないと 408 エラーを返し、会議ごと止まる。ミュート中もマイクの立て直し中も、
+    /// 音声が来ていなければ 8 秒ごとに keepalive を送る。
+    private func startKeepalive() {
+        keepalive?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .global())
+        timer.schedule(deadline: .now() + 8, repeating: 8)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let fed = self.fedSinceTick.withLock { (fed: inout Bool) -> Bool in
+                defer { fed = false }
+                return fed
+            }
+            guard !fed else { return }
+            self.currentTask?.send(.string("{\"type\": \"keepalive\"}")) { error in
+                if let error { NSLog("[Soniox] keepalive error: \(error)") }
+            }
+        }
+        timer.resume()
+        keepalive = timer
+    }
+
+    /// 一時停止の切り替え。料金は接続している時間ずっとかかる（停止中も）。
     func setPaused(_ value: Bool) {
         paused.withLock { $0 = value }
-        keepalive?.cancel()
-        keepalive = nil
         guard value else { return }
         // 止める直前の言葉が途中経過のまま残らないよう、確定させる（Soniox のおすすめどおり、
         // 0.2 秒の無音を送ってから finalize）。確定したトークンと `<fin>` が返ってきて行になる。
@@ -214,21 +234,13 @@ final class SonioxTranslationEngine: TranscriptionEngine {
         task?.send(.string("{\"type\": \"finalize\"}")) { error in
             if let error { NSLog("[Soniox] finalize error: \(error)") }
         }
-        let timer = DispatchSource.makeTimerSource(queue: .global())
-        timer.schedule(deadline: .now() + 8, repeating: 8)
-        timer.setEventHandler { [weak self] in
-            self?.currentTask?.send(.string("{\"type\": \"keepalive\"}")) { error in
-                if let error { NSLog("[Soniox] keepalive error: \(error)") }
-            }
-        }
-        timer.resume()
-        keepalive = timer
     }
 
     /// リアルタイム音声スレッドから呼ばれる。
     func feed(_ buffer: AVAudioPCMBuffer) {
         guard !paused.withLock({ $0 }) else { return }
         guard let task = currentTask, let data = converter.int16Data(from: buffer) else { return }
+        fedSinceTick.withLock { $0 = true }
         task.send(.data(data)) { error in
             if let error { NSLog("[Soniox] send error: \(error)") }
         }

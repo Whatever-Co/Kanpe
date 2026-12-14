@@ -19,10 +19,11 @@ final class AudioFileRecorder {
     var onError: ((String) -> Void)?
     private var reported = false
     private var lastOpenFailure = Date.distantPast
-    /// 最後のバッファが届いた時刻（書き込みキューで読み書きする）。
-    private var lastArrival: Date?
-    /// 届かない時間がこれを超えたら途切れとみなし、無音で埋める。
-    private static let gapThreshold: TimeInterval = 0.5
+    /// 今のファイルの音声が始まった時刻と、書いたフレーム数（書き込みキューで読み書きする）。
+    private var partStart: ContinuousClock.Instant?
+    private var writtenFrames: Int64 = 0
+    /// ファイルの長さが実時間よりこれ以上短くなったら途切れとみなし、無音で埋める。
+    private static let gapThreshold: TimeInterval = 1
     /// これより長い途切れ（スリープなど）は埋めずに新しいファイルに分ける。
     private static let longGap: TimeInterval = 60
 
@@ -42,7 +43,7 @@ final class AudioFileRecorder {
                 if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) }
             }
         }
-        let arrival = Date()
+        let arrival = ContinuousClock.now
         queue.async { [self] in
             fillGap(before: copy, arrivedAt: arrival)
             write(copy)
@@ -60,12 +61,14 @@ final class AudioFileRecorder {
     }
 
     /// 音源の立て直しで途切れた分を埋める。飛ばすとファイルの時間が縮み、再文字起こしの時刻がずれる。
-    private func fillGap(before buffer: AVAudioPCMBuffer, arrivedAt arrival: Date) {
-        defer { lastArrival = arrival }
+    private func fillGap(before buffer: AVAudioPCMBuffer, arrivedAt arrival: ContinuousClock.Instant) {
         // 形式が変わったときは新しいファイルになり、時刻はその作成日時で合う。
-        guard let lastArrival, let file, fileFormat == buffer.format else { return }
+        guard let file, fileFormat == buffer.format else { return }
         let rate = buffer.format.sampleRate
-        let gap = arrival.timeIntervalSince(lastArrival) - Double(buffer.frameLength) / rate
+        let start = partStart ?? arrival - .seconds(Double(buffer.frameLength) / rate)
+        partStart = start
+        // 前のバッファとの間隔ではなく全体の長さで比べる：遅れてまとめて届いただけの音声で、ずれが積もらない。
+        let gap = (arrival - start) / .seconds(1) - Double(writtenFrames + Int64(buffer.frameLength)) / rate
         guard gap > Self.gapThreshold else { return }
         guard gap < Self.longGap else {
             openFile(for: buffer.format)
@@ -84,6 +87,7 @@ final class AudioFileRecorder {
                 silence.frameLength = min(remaining, silence.frameCapacity)
                 try file.write(from: silence)
                 remaining -= silence.frameLength
+                writtenFrames += Int64(silence.frameLength)
             }
             log.info("[\(self.name, privacy: .public)] filled \(gap, privacy: .public) s of missing audio with silence")
         } catch {
@@ -100,6 +104,7 @@ final class AudioFileRecorder {
         guard let file else { return }
         do {
             try file.write(from: buffer)
+            writtenFrames += Int64(buffer.frameLength)
         } catch {
             report("書き込み失敗: \(error.localizedDescription)")
         }
@@ -122,6 +127,8 @@ final class AudioFileRecorder {
             )
             fileFormat = format
             part = next
+            partStart = nil
+            writtenFrames = 0
         } catch {
             report("\(filename) を開けない: \(error.localizedDescription)")
             file = nil

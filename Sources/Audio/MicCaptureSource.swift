@@ -76,11 +76,11 @@ final class MicCaptureSource: AudioCaptureSource {
         let deadline = Date().addingTimeInterval(Self.retryLimit)
         while true {
             guard !stopRequested.withLock({ $0 }) else { throw CancellationError() }
-            guard let device = preferredDeviceID ?? Self.defaultInputDevice() else {
-                throw Self.error("入力デバイスが見つからない")
-            }
-            holdInputDevice(device)
             do {
+                guard let device = preferredDeviceID ?? Self.defaultInputDevice() else {
+                    throw Self.error("入力デバイスが見つからない")
+                }
+                holdInputDevice(device)
                 return try startEngine()
             } catch {
                 teardownEngine()
@@ -141,7 +141,10 @@ final class MicCaptureSource: AudioCaptureSource {
         teardownEngine()
         do {
             try startEngineWithRetry()
-            reportedFailure = false
+            if reportedFailure {
+                reportedFailure = false
+                onFailure?("マイクの録音を再開した")
+            }
             log.info("restarted after configuration change")
         } catch is CancellationError {
             // stop() が続けて後始末する。
